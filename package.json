@@ -1,0 +1,23 @@
+{
+  "name": "north-pole-hotline",
+  "version": "0.1.0",
+  "private": true,
+  "description": "North Pole Hotline: kids call and talk to Santa or an elf. Twilio Media Streams + OpenAI Realtime on Cloudflare Workers + Durable Objects.",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.scripts.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "cf-typegen": "wrangler types",
+    "test:calls": "node scripts/test-calls.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
+  }
+}

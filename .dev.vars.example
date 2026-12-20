@@ -1,0 +1,14 @@
+# Copy to .dev.vars for local development (never commit .dev.vars).
+# In production set these with: npx wrangler secret put OPENAI_API_KEY
+
+# Required: OpenAI API key with Realtime API access.
+OPENAI_API_KEY=sk-your-openai-key
+
+# Recommended: Twilio Auth Token, used to verify X-Twilio-Signature on POST /incoming-call.
+TWILIO_AUTH_TOKEN=your-twilio-auth-token
+
+# Optional: only needed if a tunnel/proxy rewrites the public URL Twilio signed.
+# PUBLIC_BASE_URL=https://your-tunnel.example.com
+
+# Optional: secret salt for parental pre-registration hashes.
+# REGISTRY_SALT=change-me

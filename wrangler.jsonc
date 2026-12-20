@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "north-pole-hotline",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true
+  },
+  // SQLite-backed Durable Objects: available on both the Workers Free and Paid plans.
+  "durable_objects": {
+    "bindings": [
+      { "name": "CALL_SESSIONS", "class_name": "NorthPoleCallSession" },
+      { "name": "RATE_LIMITER", "class_name": "RateLimiter" },
+      { "name": "CALLER_REGISTRY", "class_name": "CallerRegistry" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["NorthPoleCallSession", "RateLimiter"] },
+    { "tag": "v2", "new_sqlite_classes": ["CallerRegistry"] }
+  ],
+  "vars": {
+    "OPENAI_REALTIME_MODEL": "gpt-realtime-2.1",
+    "VOICE_JINGLE": "coral",
+    "VOICE_SANTA": "cedar",
+    "VOICE_SPRINKLES": "shimmer",
+    "SPEED_JINGLE": "1.05",
+    "SPEED_SANTA": "0.9",
+    "SPEED_SPRINKLES": "1.1",
+    "VAD_EAGERNESS": "low",
+    "MAX_CALL_SECONDS": "300",
+    "DAILY_CALL_CAP": "10",
+    "SILENCE_CHECKIN_SECONDS": "8",
+    "REQUIRE_TWILIO_SIGNATURE": "true",
+    "HOTLINE_PHONE_NUMBER": ""
+  }
+}
