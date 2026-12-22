@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSayHangupTwiml,
-  buildStreamTwiml,
+  buildConversationRelayTwiml,
   computeTwilioSignature,
   escapeXml,
   hashCaller,
-  mediaStreamUrl,
+  conversationRelayUrl,
   signatureUrlCandidates,
   timingSafeEqual,
-  twilioClearMessage,
   validateTwilioSignature,
   verifyTwilioRequest,
 } from "../src/twilio";
@@ -65,9 +64,9 @@ describe("caller hashing", () => {
 });
 
 describe("TwiML", () => {
-  it("builds a Connect/Stream response", () => {
-    const xml = buildStreamTwiml("wss://np.example/media-stream", { callSid: "CA123" });
-    expect(xml).toContain('<Connect><Stream url="wss://np.example/media-stream">');
+  it("builds a Connect/ConversationRelay response", () => {
+    const xml = buildConversationRelayTwiml("wss://np.example/conversation-relay", { voice: "abc-v4", params: { callSid: "CA123" } });
+    expect(xml).toContain('<Connect><ConversationRelay url="wss://np.example/conversation-relay"');
     expect(xml).toContain('<Parameter name="callSid" value="CA123"/>');
     expect(xml.startsWith("<?xml")).toBe(true);
   });
@@ -78,14 +77,10 @@ describe("TwiML", () => {
     expect(buildSayHangupTwiml("bye")).toContain("<Hangup/>");
   });
 
-  it("derives the wss stream URL from the request", () => {
-    expect(mediaStreamUrl("https://np.workers.dev/incoming-call")).toBe("wss://np.workers.dev/media-stream");
-    expect(mediaStreamUrl("http://localhost:8787/incoming-call")).toBe("ws://localhost:8787/media-stream");
-    expect(mediaStreamUrl("https://tunnel.example/incoming-call", "https://public.example")).toBe("wss://public.example/media-stream");
-  });
-
-  it("builds a clear message for barge-in", () => {
-    expect(JSON.parse(twilioClearMessage("MZ1"))).toEqual({ event: "clear", streamSid: "MZ1" });
+  it("derives the wss ConversationRelay URL from the request", () => {
+    expect(conversationRelayUrl("https://np.workers.dev/incoming-call")).toBe("wss://np.workers.dev/conversation-relay");
+    expect(conversationRelayUrl("http://localhost:8787/incoming-call")).toBe("ws://localhost:8787/conversation-relay");
+    expect(conversationRelayUrl("https://tunnel.example/incoming-call", "https://public.example")).toBe("wss://public.example/conversation-relay");
   });
 });
 

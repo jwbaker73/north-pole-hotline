@@ -19,18 +19,19 @@
     { "tag": "v2", "new_sqlite_classes": ["CallerRegistry"] }
   ],
   "vars": {
-    "OPENAI_REALTIME_MODEL": "gpt-realtime-2.1",
-    "VOICE_JINGLE": "coral",
-    "VOICE_SANTA": "cedar",
-    "VOICE_SPRINKLES": "shimmer",
-    "SPEED_JINGLE": "1.05",
-    "SPEED_SANTA": "0.9",
-    "SPEED_SPRINKLES": "1.1",
-    "VAD_EAGERNESS": "low",
+    // OpenAI Chat Completions model used for the conversation text.
+    "OPENAI_MODEL": "gpt-4o-mini",
+    // ElevenLabs voice IDs from Twilio's ConversationRelay voice inventory.
+    // A bare ID gets "-<ELEVENLABS_MODEL>" appended; a value that already
+    // contains "-" (e.g. "<id>-v4_turbo" or "<id>-v4-0.35_0.8") is used as-is.
+    "JINGLE_VOICE_ID": "fBD19tfE58bkETeiwUoC",
+    "SANTA_VOICE_ID": "uDsPstFWFBUXjIBimV7s",
+    "SPRINKLES_VOICE_ID": "8JCUMl9Ev0c6NwL19LvI",
+    "ELEVENLABS_MODEL": "v4",
     "MAX_CALL_SECONDS": "300",
     "DAILY_CALL_CAP": "10",
-    "SILENCE_CHECKIN_SECONDS": "8",
+    "SILENCE_CHECKIN_SECONDS": "12",
     "REQUIRE_TWILIO_SIGNATURE": "true",
-    "HOTLINE_PHONE_NUMBER": ""
+    "HOTLINE_PHONE_NUMBER": "+1 (678) 321-9897"
   }
 }

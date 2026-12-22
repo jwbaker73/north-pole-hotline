@@ -1,7 +1,7 @@
 # Copy to .dev.vars for local development (never commit .dev.vars).
 # In production set these with: npx wrangler secret put OPENAI_API_KEY
 
-# Required: OpenAI API key with Realtime API access.
+# Required: OpenAI API key (Chat Completions access).
 OPENAI_API_KEY=sk-your-openai-key
 
 # Recommended: Twilio Auth Token, used to verify X-Twilio-Signature on POST /incoming-call.
@@ -12,3 +12,6 @@ TWILIO_AUTH_TOKEN=your-twilio-auth-token
 
 # Optional: secret salt for parental pre-registration hashes.
 # REGISTRY_SALT=change-me
+
+# Optional: override the Chat Completions URL (local mock testing only).
+# OPENAI_CHAT_URL=http://127.0.0.1:18797/v1/chat/completions

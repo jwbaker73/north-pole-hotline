@@ -4,8 +4,10 @@
  *   GET    /               Parental Pre-Registration Portal
  *   POST   /api/register   Save a parental pre-registration
  *   DELETE /api/register   Forget a registered phone number
- *   POST   /incoming-call  Twilio voice webhook -> TwiML <Connect><Stream>
- *   GET    /media-stream   Twilio Media Streams WebSocket -> NorthPoleCallSession DO
+ *   POST   /incoming-call  Twilio voice webhook -> TwiML <Connect><ConversationRelay>
+ *   POST   /twilio/voice   Alias of /incoming-call
+ *   GET    /conversation-relay  Twilio ConversationRelay WebSocket -> NorthPoleCallSession DO
+ *   GET    /audio/:name.wav     North Pole sound effects for ConversationRelay "play"
  *   GET    /health         Liveness check
  */
 import { NorthPoleCallSession, numEnv, type Env } from "./call-session";
@@ -14,11 +16,13 @@ import { CallerRegistry } from "./caller-registry";
 import { portalResponse } from "./portal";
 import { normalizePhoneE164 } from "./phone";
 import { validateRegistration } from "./registration";
+import { audioRouteSound, soundToWav } from "./audio";
+import { PERSONA_DEFAULTS, formatElevenLabsVoice } from "./personas";
 import {
+  buildConversationRelayTwiml,
   buildSayHangupTwiml,
-  buildStreamTwiml,
+  conversationRelayUrl,
   hashCaller,
-  mediaStreamUrl,
   twimlResponse,
   verifyTwilioRequest,
 } from "./twilio";
@@ -72,10 +76,11 @@ export default {
       case "/health":
         return Response.json({ ok: true, service: "north-pole-hotline" });
       case "/incoming-call":
+      case "/twilio/voice":
         if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
         return handleIncomingCall(request, env);
-      case "/media-stream":
-        return handleMediaStream(request, env);
+      case "/conversation-relay":
+        return handleConversationRelay(request, env);
       case "/api/register":
         if (request.method === "POST") return handleRegister(request, env);
         if (request.method === "DELETE") return handleForget(request, env);
@@ -84,6 +89,7 @@ export default {
         if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
         return portalResponse(env.HOTLINE_PHONE_NUMBER);
       default:
+        if (url.pathname.startsWith("/audio/")) return handleAudio(request, url);
         return new Response("Not Found", { status: 404 });
     }
   },
@@ -195,12 +201,42 @@ async function handleIncomingCall(request: Request, env: Env): Promise<Response>
   const regHash = await hashPhoneForRegistry(caller, env);
   if (regHash) streamParams.callerHash = regHash;
 
-  // 4. Connect the call to our Media Stream, handled by a per-call Durable Object.
-  const streamUrl = `${mediaStreamUrl(request.url, env.PUBLIC_BASE_URL)}?callSid=${encodeURIComponent(callSid)}`;
-  return twimlResponse(buildStreamTwiml(streamUrl, streamParams));
+  // 4. Connect the call to Twilio ConversationRelay (Deepgram STT + ElevenLabs v4
+  //    TTS), handled by a per-call Durable Object over one WebSocket.
+  const wsUrl = `${conversationRelayUrl(request.url, env.PUBLIC_BASE_URL)}?callSid=${encodeURIComponent(callSid)}`;
+  return twimlResponse(
+    buildConversationRelayTwiml(wsUrl, {
+      voice: jingleVoice(env),
+      params: streamParams,
+      hints: "Santa, Jingle, Sprinkles, North Pole, Nice List, elves, reindeer",
+    }),
+  );
 }
 
-async function handleMediaStream(request: Request, env: Env): Promise<Response> {
+/** Jingle's ElevenLabs voice string (opening persona), e.g. "<id>-v4". */
+export function jingleVoice(env: Env): string {
+  return formatElevenLabsVoice(
+    env.JINGLE_VOICE_ID?.trim() || PERSONA_DEFAULTS.jingle.defaultVoiceId,
+    env.ELEVENLABS_MODEL?.trim() || "v4",
+  );
+}
+
+/** Serve a synthesized North Pole sound effect as 8 kHz 16-bit PCM WAV. */
+function handleAudio(request: Request, url: URL): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method Not Allowed", { status: 405 });
+  const sound = audioRouteSound(url.pathname);
+  if (!sound) return new Response("Not Found", { status: 404 });
+  const wav = soundToWav(sound);
+  return new Response(request.method === "HEAD" ? null : wav, {
+    headers: {
+      "Content-Type": "audio/wav",
+      "Content-Length": String(wav.byteLength),
+      "Cache-Control": "public, max-age=86400",
+    },
+  });
+}
+
+async function handleConversationRelay(request: Request, env: Env): Promise<Response> {
   if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
     return new Response("Expected WebSocket upgrade", { status: 426 });
   }

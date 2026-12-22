@@ -1,5 +1,5 @@
 /**
- * In-call tools exposed to the OpenAI Realtime model, and their execution
+ * In-call tools exposed to the OpenAI Chat Completions model, and their execution
  * against the shared North Pole Call Card.
  */
 import {
@@ -113,10 +113,16 @@ export const TOOL_DEFINITIONS: RealtimeFunctionTool[] = [
     type: "function",
     name: "end_call",
     description:
-      "Hang up after you have said your warm goodbye. Call this only after the goodbye has been spoken.",
+      "Hang up after you have said your warm goodbye. Call this only after the goodbye has been spoken. If you have not said goodbye yet, include it in 'farewell' and it will be spoken before hanging up.",
     parameters: {
       type: "object",
-      properties: { reason: { type: "string" } },
+      properties: {
+        reason: { type: "string" },
+        farewell: {
+          type: "string",
+          description: "Optional warm goodbye to speak before hanging up, if you have not already said one.",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -126,7 +132,7 @@ export type ToolEffect =
   | { kind: "none" }
   | { kind: "transfer"; persona: PersonaId; reason?: string }
   | { kind: "sound"; sound: SoundName }
-  | { kind: "end_call" };
+  | { kind: "end_call"; farewell?: string };
 
 export interface ToolResult {
   /** JSON-serializable output returned to the model. */
@@ -201,7 +207,11 @@ export function executeTool(
           name: result.name,
           note: result.note,
           guidance:
-            "Always kind. Say they are on the Nice List. Never say naughty. Suggested sounds: page flip, then a chime.",
+            "Always kind. Say they are on the Nice List. Never say naughty." +
+            (card.secretNote && card.childName
+              ? ` Weave in Santa's secret note about ${card.childName} now, naturally and in your own words: "${card.secretNote}".`
+              : "") +
+            " For a page-flip sound, call play_north_pole_sound; never write sound words in brackets.",
         },
         effect: { kind: "none" },
       };
@@ -241,7 +251,13 @@ export function executeTool(
       return { output: { ok: true, played: args.sound }, effect: { kind: "sound", sound: args.sound } };
     }
     case "end_call":
-      return { output: { ok: true, message: "Ending the call after the goodbye." }, effect: { kind: "end_call" } };
+      {
+        const farewell = typeof args.farewell === "string" ? args.farewell.trim().slice(0, 300) : "";
+        return {
+          output: { ok: true, message: "Ending the call after the goodbye." },
+          effect: farewell ? { kind: "end_call", farewell } : { kind: "end_call" },
+        };
+      }
     default:
       return { output: { ok: false, message: `Unknown tool: ${name}` }, effect: { kind: "none" } };
   }

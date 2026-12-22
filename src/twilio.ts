@@ -1,6 +1,6 @@
 /**
  * Twilio helpers: webhook signature validation, TwiML generation, and
- * Media Streams message builders.
+ * ConversationRelay TwiML and message builders.
  */
 
 // ---------------------------------------------------------------------------
@@ -125,18 +125,11 @@ export function escapeXml(value: string): string {
     .replace(/'/g, "&apos;");
 }
 
-/** Build the wss:// media stream URL for a request host. */
-export function mediaStreamUrl(requestUrl: string, publicBaseUrl?: string): string {
+/** Build the wss:// ConversationRelay WebSocket URL for a request host. */
+export function conversationRelayUrl(requestUrl: string, publicBaseUrl?: string): string {
   const u = new URL(publicBaseUrl || requestUrl);
   const scheme = u.protocol === "http:" ? "ws:" : "wss:";
-  return `${scheme}//${u.host}/media-stream`;
-}
-
-export function buildStreamTwiml(streamUrl: string, params: Record<string, string> = {}): string {
-  const paramXml = Object.entries(params)
-    .map(([k, v]) => `<Parameter name="${escapeXml(k)}" value="${escapeXml(v)}"/>`)
-    .join("");
-  return `<?xml version="1.0" encoding="UTF-8"?><Response><Connect><Stream url="${escapeXml(streamUrl)}">${paramXml}</Stream></Connect></Response>`;
+  return `${scheme}//${u.host}/conversation-relay`;
 }
 
 export function buildSayHangupTwiml(message: string): string {
@@ -148,37 +141,91 @@ export function twimlResponse(xml: string, status = 200): Response {
 }
 
 // ---------------------------------------------------------------------------
-// Media Streams messages (server -> Twilio)
+// ConversationRelay messages
 // ---------------------------------------------------------------------------
 
-export function twilioMediaMessage(streamSid: string, base64Mulaw: string): string {
-  return JSON.stringify({ event: "media", streamSid, media: { payload: base64Mulaw } });
-}
-
-export function twilioMarkMessage(streamSid: string, name: string): string {
-  return JSON.stringify({ event: "mark", streamSid, mark: { name } });
-}
-
-export function twilioClearMessage(streamSid: string): string {
-  return JSON.stringify({ event: "clear", streamSid });
-}
-
-/** Messages Twilio sends to us over the Media Stream WebSocket. */
-export type TwilioInboundMessage =
-  | { event: "connected"; protocol?: string; version?: string }
+/** Messages ConversationRelay sends to our WebSocket. */
+export type ConversationRelayInbound =
   | {
-      event: "start";
-      sequenceNumber?: string;
-      streamSid: string;
-      start: {
-        streamSid: string;
-        callSid: string;
-        tracks?: string[];
-        customParameters?: Record<string, string>;
-        mediaFormat?: { encoding: string; sampleRate: number; channels: number };
-      };
+      type: "setup";
+      sessionId?: string;
+      callSid?: string;
+      from?: string;
+      to?: string;
+      direction?: string;
+      customParameters?: Record<string, string>;
+      /** Present when applicationReconnect="true": "initial" or "reconnect". */
+      connectionType?: "initial" | "reconnect";
+      reconnectAttempt?: number;
     }
-  | { event: "media"; streamSid: string; media: { track?: string; chunk?: string; timestamp?: string; payload: string } }
-  | { event: "dtmf"; streamSid: string; dtmf: { track?: string; digit: string } }
-  | { event: "mark"; streamSid: string; mark: { name: string } }
-  | { event: "stop"; streamSid: string; stop?: { callSid?: string } };
+  | { type: "prompt"; voicePrompt?: string; lang?: string; last?: boolean }
+  | { type: "interrupt"; utteranceUntilInterrupt?: string; durationUntilInterruptMs?: number }
+  | { type: "dtmf"; digit?: string }
+  | { type: "error"; description?: string }
+  | { type: "info"; name?: string; value?: unknown }
+  | { type: string; [key: string]: unknown };
+
+export interface ConversationRelayTwimlOptions {
+  /** ElevenLabs voice string for the opening persona (Jingle), e.g. "<id>-v4". */
+  voice: string;
+  params?: Record<string, string>;
+  hints?: string;
+}
+
+/**
+ * TwiML that connects the call to Twilio ConversationRelay (Deepgram STT +
+ * ElevenLabs v4 TTS). No welcomeGreeting: the Worker streams Jingle's
+ * personalized greeting as soon as the "setup" message arrives.
+ */
+export function buildConversationRelayTwiml(wsUrl: string, opts: ConversationRelayTwimlOptions): string {
+  const attrs: Record<string, string> = {
+    url: wsUrl,
+    ttsProvider: "ElevenLabs",
+    voice: opts.voice,
+    transcriptionProvider: "Deepgram",
+    speechModel: "nova-3-general",
+    language: "en-US",
+    interruptible: "true",
+    echoPromptFiltering: "true",
+    applicationReconnect: "true",
+    dtmfDetection: "true",
+    events: "speaker-events config-updated",
+  };
+  if (opts.hints) attrs.hints = opts.hints;
+  const attrXml = Object.entries(attrs)
+    .map(([k, v]) => k + '="' + escapeXml(v) + '"')
+    .join(" ");
+  const paramXml = Object.entries(opts.params ?? {})
+    .map(([k, v]) => '<Parameter name="' + escapeXml(k) + '" value="' + escapeXml(v) + '"/>')
+    .join("");
+  return '<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay ' + attrXml + ">" + paramXml + "</ConversationRelay></Connect></Response>";
+}
+
+/** Stream one text token to ConversationRelay for TTS. */
+export function crTextMessage(token: string, last: boolean): string {
+  return JSON.stringify({ type: "text", token, last });
+}
+
+/** Play a media URL (e.g. a North Pole sound effect) to the caller. */
+export function crPlayMessage(
+  source: string,
+  opts: { loop?: number; preemptible?: boolean; interruptible?: boolean } = {},
+): string {
+  return JSON.stringify({
+    type: "play",
+    source,
+    loop: opts.loop ?? 1,
+    preemptible: opts.preemptible ?? false,
+    ...(opts.interruptible !== undefined ? { interruptible: opts.interruptible } : {}),
+  });
+}
+
+/** Mid-call voice switch: change the ElevenLabs voice of the active language. */
+export function crVoiceConfigMessage(voice: string, language = "en-US"): string {
+  return JSON.stringify({ type: "config", language: { code: language, ttsProvider: "ElevenLabs", voice } });
+}
+
+/** End the ConversationRelay session; control returns to Twilio, which hangs up. */
+export function crEndMessage(handoffData?: Record<string, unknown>): string {
+  return JSON.stringify(handoffData ? { type: "end", handoffData: JSON.stringify(handoffData) } : { type: "end" });
+}

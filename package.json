@@ -2,7 +2,7 @@
   "name": "north-pole-hotline",
   "version": "0.1.0",
   "private": true,
-  "description": "North Pole Hotline: kids call and talk to Santa or an elf. Twilio Media Streams + OpenAI Realtime on Cloudflare Workers + Durable Objects.",
+  "description": "North Pole Hotline: kids call and talk to Santa or an elf. Twilio ConversationRelay + ElevenLabs v4 + OpenAI Chat Completions streaming on Cloudflare Workers + Durable Objects.",
   "license": "MIT",
   "type": "module",
   "scripts": {

@@ -103,7 +103,7 @@ Options:
   --url <url>            Worker base URL (default http://127.0.0.1:8787)
   --scenario <name|all>  pre-registered-santa, sibling-workshop, unregistered-cold,
                          guardrails-barge-in, demo-rehearsal, all, or a comma list
-  --mock                 Zero-cost mode: starts a local mock OpenAI Realtime server and a
+  --mock                 Zero-cost mode: starts a local mock OpenAI Chat Completions server and a
                          local wrangler dev wired to it (no API spend)
   --keep-registration    Do not delete test registrations afterwards
   --no-caller-audio      Record only what the caller hears (no caller voice in the WAV)
@@ -225,8 +225,11 @@ class MockServerVoice extends MockVoice {
   }
 }
 
+const SANTA_VOICE_PREFIX = "uDsPstFWFBUXjIBimV7s";
+const SPRINKLES_VOICE_PREFIX = "eppqEXVumQ3CfdndcIBd";
+
 // ---------------------------------------------------------------------------
-// Simulated Twilio Media Stream
+// Simulated Twilio ConversationRelay
 // ---------------------------------------------------------------------------
 
 interface Segment {
@@ -234,30 +237,62 @@ interface Segment {
   endMs: number;
 }
 
+interface RelayOutbound {
+  type: string;
+  token?: string;
+  last?: boolean;
+  source?: string;
+  loop?: number;
+  language?: { code?: string; ttsProvider?: string; voice?: string };
+  handoffData?: string;
+  event?: string;
+  [k: string]: unknown;
+}
+
+/** Estimated ElevenLabs speaking rate (matches the Worker's playback estimate). */
+const MS_PER_CHAR = 62;
+/** How long to keep waiting after a completed reply for a follow-up (e.g. after a tool call). */
+const FOLLOW_UP_GRACE_MS = 1800;
+
 class SimulatedCall {
   ws: WebSocket;
-  streamSid = "MZ" + crypto.randomBytes(16).toString("hex");
+  sessionId = "VX" + crypto.randomBytes(16).toString("hex");
   callSid: string;
+  baseUrl: string;
   startedAt = 0;
   closed = false;
+  endedByServer = false;
+  endAtMs: number | null = null;
 
   /** Assistant/effects audio placed on the playout timeline. */
   playout: Array<{ startMs: number; mulaw: Uint8Array }> = [];
   playoutEndMs = 0;
-  /** Caller audio placed on the timeline. */
   callerTrack: Array<{ startMs: number; mulaw: Uint8Array }> = [];
   assistantSegments: Segment[] = [];
   debugEvents: DebugEvent[] = [];
-  clearCount = 0;
-  marks: string[] = [];
-  mediaMessages = 0;
 
-  private pump: ReturnType<typeof setInterval> | null = null;
-  private outbound: Uint8Array[] = []; // queued caller frames
-  private chunkSeq = 0;
+  /** Completed spoken replies (a reply ends with a text token with last: true). */
+  replies: Array<{ text: string; voice: string; startMs: number; endMs: number; completedAtMs: number; interrupted: boolean }> = [];
+  currentReplyText = "";
+  currentReplyStartMs: number | null = null;
+  textTokens = 0;
+  lastTokenAtMs = 0;
+  plays: Array<{ source: string; atMs: number }> = [];
+  configs: Array<{ voice?: string; ttsProvider?: string; atMs: number }> = [];
+  interruptsSent: Array<{ utteranceUntilInterrupt: string; atMs: number }> = [];
+  promptsSent: Array<{ text: string; atMs: number }> = [];
+  relayErrors: string[] = [];
+  voice: string;
+  voicesUsed: string[] = [];
+  setupSent = false;
 
-  constructor(wsUrl: string, callSid: string) {
+  private wavCache = new Map<string, Promise<Uint8Array | null>>();
+
+  constructor(wsUrl: string, callSid: string, baseUrl: string, initialVoice: string) {
     this.callSid = callSid;
+    this.baseUrl = baseUrl;
+    this.voice = initialVoice;
+    this.voicesUsed.push(initialVoice);
     this.ws = new WebSocket(wsUrl);
   }
 
@@ -265,122 +300,195 @@ class SimulatedCall {
     return this.startedAt ? Date.now() - this.startedAt : 0;
   }
 
-  async connect(customParameters: Record<string, string>): Promise<void> {
+  async connect(customParameters: Record<string, string>, setup: Record<string, unknown> = {}): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       this.ws.addEventListener("open", () => resolve());
-      this.ws.addEventListener("error", () => reject(new Error("WebSocket connection to /media-stream failed")));
+      this.ws.addEventListener("error", () => reject(new Error("WebSocket connection to /conversation-relay failed")));
     });
     this.startedAt = Date.now();
     this.ws.addEventListener("message", (e) => this.onMessage(String(e.data)));
     this.ws.addEventListener("close", () => {
       this.closed = true;
-      if (this.pump) clearInterval(this.pump);
     });
-    this.send({ event: "connected", protocol: "Call", version: "1.0.0" });
     this.send({
-      event: "start",
-      sequenceNumber: "1",
-      streamSid: this.streamSid,
-      start: {
-        streamSid: this.streamSid,
-        accountSid: "AC" + "0".repeat(32),
-        callSid: this.callSid,
-        tracks: ["inbound"],
-        customParameters,
-        mediaFormat: { encoding: "audio/x-mulaw", sampleRate: 8000, channels: 1 },
-      },
+      type: "setup",
+      sessionId: this.sessionId,
+      accountSid: "AC" + "0".repeat(32),
+      callSid: this.callSid,
+      from: setup.from ?? "+15550001111",
+      to: "+15550009999",
+      direction: "inbound",
+      callStatus: "RINGING",
+      connectionType: "initial",
+      customParameters,
     });
-    // Real-time inbound audio: queued caller frames, otherwise silence.
-    let nextAt = Date.now();
-    this.pump = setInterval(() => {
-      if (this.closed) return;
-      const now = Date.now();
-      while (nextAt <= now) {
-        const frame = this.outbound.shift() ?? new Uint8Array(FRAME_BYTES).fill(0xff);
-        this.sendMedia(frame);
-        nextAt += 20;
-      }
-    }, 10);
+    this.setupSent = true;
   }
 
-  private send(obj: unknown): void {
+  send(obj: unknown): void {
     if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj));
   }
 
-  private sendMedia(frame: Uint8Array): void {
-    this.chunkSeq++;
-    this.send({
-      event: "media",
-      streamSid: this.streamSid,
-      media: {
-        track: "inbound",
-        chunk: String(this.chunkSeq),
-        timestamp: String(this.now()),
-        payload: Buffer.from(frame).toString("base64"),
-      },
-    });
-    this.callerTrack.push({ startMs: this.now(), mulaw: frame });
+  private toneFor(voice: string): number {
+    if (voice.startsWith(SANTA_VOICE_PREFIX)) return 150;
+    if (voice.startsWith(SPRINKLES_VOICE_PREFIX)) return 990;
+    return 660;
+  }
+
+  private placeAudio(mulaw: Uint8Array, earliestMs = 0): { startMs: number; endMs: number } {
+    const now = this.now();
+    const start = Math.max(now, this.playoutEndMs, earliestMs);
+    this.playout.push({ startMs: start, mulaw });
+    const durMs = mulaw.length / 8;
+    const last = this.assistantSegments[this.assistantSegments.length - 1];
+    if (last && start - last.endMs < 400) last.endMs = start + durMs;
+    else this.assistantSegments.push({ startMs: start, endMs: start + durMs });
+    this.playoutEndMs = start + durMs;
+    return { startMs: start, endMs: start + durMs };
+  }
+
+  private fetchWav(source: string): Promise<Uint8Array | null> {
+    let p = this.wavCache.get(source);
+    if (!p) {
+      p = (async () => {
+        try {
+          // The Worker builds absolute URLs from its public base; fetch via the test base URL.
+          const u = new URL(source);
+          const res = await fetch(this.baseUrl + u.pathname);
+          if (!res.ok) {
+            this.relayErrors.push("play source " + u.pathname + " -> HTTP " + res.status);
+            return null;
+          }
+          const wav = decodeWav(new Uint8Array(await res.arrayBuffer()));
+          const pcm = resamplePcm16(wav.samples, wav.sampleRate, TELEPHONE_RATE);
+          return pcm16ToMulawFrames(pcm);
+        } catch (err) {
+          this.relayErrors.push("play fetch failed: " + String(err));
+          return null;
+        }
+      })();
+      this.wavCache.set(source, p);
+    }
+    return p;
   }
 
   private onMessage(data: string): void {
-    let msg: { event: string; media?: { payload: string }; mark?: { name: string }; [k: string]: unknown };
-    try { msg = JSON.parse(data); } catch { return; }
-    const now = this.now();
-    if (msg.event === "media" && msg.media?.payload) {
-      const mulaw = new Uint8Array(Buffer.from(msg.media.payload, "base64"));
-      const start = Math.max(now, this.playoutEndMs);
-      this.playout.push({ startMs: start, mulaw });
-      const durMs = mulaw.length / 8;
-      const last = this.assistantSegments[this.assistantSegments.length - 1];
-      if (last && start - last.endMs < 400) last.endMs = start + durMs;
-      else this.assistantSegments.push({ startMs: start, endMs: start + durMs });
-      this.playoutEndMs = start + durMs;
-      this.mediaMessages++;
-    } else if (msg.event === "clear") {
-      this.clearCount++;
-      // Drop audio that has not played yet.
-      this.playout = this.playout
-        .map((p) => {
-          if (p.startMs >= now) return null;
-          const keepBytes = Math.floor((now - p.startMs) * 8);
-          return keepBytes < p.mulaw.length ? { startMs: p.startMs, mulaw: p.mulaw.subarray(0, keepBytes) } : p;
-        })
-        .filter((p): p is { startMs: number; mulaw: Uint8Array } => p !== null);
-      this.playoutEndMs = now;
-      const last = this.assistantSegments[this.assistantSegments.length - 1];
-      if (last && last.endMs > now) last.endMs = now;
-    } else if (msg.event === "mark" && msg.mark) {
-      this.marks.push(msg.mark.name);
-      this.send({ event: "mark", streamSid: this.streamSid, mark: { name: msg.mark.name } });
-    } else if (msg.event === "northpole.debug") {
+    let msg: RelayOutbound;
+    try { msg = JSON.parse(data) as RelayOutbound; } catch { return; }
+    if (msg.event === "northpole.debug") {
       this.debugEvents.push(msg as unknown as DebugEvent);
+      return;
     }
-  }
-
-  /** Queue a caller utterance (μ-law) plus trailing silence so end-of-speech is detected. */
-  speak(mulaw: Uint8Array): { startMs: number; endMs: number } {
-    const startMs = this.now() + this.outbound.length * 20;
-    for (let o = 0; o < mulaw.length; o += FRAME_BYTES) {
-      const f = mulaw.subarray(o, o + FRAME_BYTES);
-      if (f.length === FRAME_BYTES) this.outbound.push(f);
-      else this.outbound.push(concatBytes([f, new Uint8Array(FRAME_BYTES - f.length).fill(0xff)]));
+    switch (msg.type) {
+      case "text": {
+        const token = typeof msg.token === "string" ? msg.token : "";
+        this.textTokens++;
+        this.lastTokenAtMs = this.now();
+        if (token) {
+          if (this.currentReplyStartMs === null) this.currentReplyStartMs = Math.max(this.now(), this.playoutEndMs);
+          this.currentReplyText += token;
+          const spoken = token.replace(/\[[^\]]*\]/g, "");
+          this.placeAudio(toneMulaw(this.toneFor(this.voice), Math.max(20, spoken.length * MS_PER_CHAR)));
+        }
+        if (msg.last === true) {
+          this.replies.push({
+            text: this.currentReplyText,
+            voice: this.voice,
+            startMs: this.currentReplyStartMs ?? this.now(),
+            endMs: this.playoutEndMs,
+            completedAtMs: this.now(),
+            interrupted: false,
+          });
+          this.currentReplyText = "";
+          this.currentReplyStartMs = null;
+        }
+        break;
+      }
+      case "play": {
+        const source = String(msg.source ?? "");
+        this.plays.push({ source, atMs: this.now() });
+        void this.fetchWav(source).then((mulaw) => {
+          if (mulaw) this.placeAudio(mulaw);
+        });
+        break;
+      }
+      case "config": {
+        const lang = msg.language ?? {};
+        this.configs.push({ voice: lang.voice, ttsProvider: lang.ttsProvider, atMs: this.now() });
+        if (lang.voice) {
+          this.voice = lang.voice;
+          this.voicesUsed.push(lang.voice);
+        }
+        break;
+      }
+      case "language": {
+        const voice = typeof msg.voice === "string" ? msg.voice : undefined;
+        this.configs.push({ voice, ttsProvider: typeof msg.ttsProvider === "string" ? msg.ttsProvider : undefined, atMs: this.now() });
+        if (voice) {
+          this.voice = voice;
+          this.voicesUsed.push(voice);
+        }
+        break;
+      }
+      case "end":
+        this.endedByServer = true;
+        this.endAtMs = this.now();
+        // ConversationRelay ends the session and closes the WebSocket.
+        setTimeout(() => { try { this.ws.close(); } catch { /* ignore */ } }, 100);
+        break;
+      default:
+        break;
     }
-    const endMs = startMs + (mulaw.length / 8);
-    for (let i = 0; i < 40; i++) this.outbound.push(new Uint8Array(FRAME_BYTES).fill(0xff)); // 800 ms
-    return { startMs, endMs };
   }
 
   isAssistantPlaying(): boolean {
-    return this.playoutEndMs > this.now() + 50;
+    return this.playoutEndMs > this.now() + 50 || this.currentReplyText.length > 0;
+  }
+
+  /** ConversationRelay transcribed the caller's utterance and sends a final prompt. */
+  speakText(text: string, mulaw: Uint8Array | null): { startMs: number; endMs: number } {
+    const startMs = this.now();
+    const durMs = mulaw ? mulaw.length / 8 : Math.max(800, text.length * 60);
+    if (mulaw) this.callerTrack.push({ startMs, mulaw });
+    const endMs = startMs + durMs;
+    setTimeout(() => {
+      this.promptsSent.push({ text, atMs: this.now() });
+      this.send({ type: "prompt", voicePrompt: text, lang: "en-US", last: true });
+    }, durMs + 300);
+    return { startMs, endMs: endMs + 300 };
+  }
+
+  /** Caller talks over the assistant: ConversationRelay stops TTS and reports the interrupt. */
+  interrupt(text: string, mulaw: Uint8Array | null): { startMs: number; endMs: number } {
+    const now = this.now();
+    const heard = this.currentReplyText || this.replies[this.replies.length - 1]?.text || "";
+    const cut = heard.slice(0, Math.max(1, Math.floor(heard.length / 2)));
+    // Drop audio that has not played yet.
+    this.playout = this.playout
+      .map((p) => {
+        if (p.startMs >= now) return null;
+        const keepBytes = Math.floor((now - p.startMs) * 8);
+        return keepBytes < p.mulaw.length ? { startMs: p.startMs, mulaw: p.mulaw.subarray(0, keepBytes) } : p;
+      })
+      .filter((p): p is { startMs: number; mulaw: Uint8Array } => p !== null);
+    this.playoutEndMs = now;
+    const last = this.assistantSegments[this.assistantSegments.length - 1];
+    if (last && last.endMs > now) last.endMs = now;
+    if (this.currentReplyText) {
+      this.replies.push({ text: cut, voice: this.voice, startMs: this.currentReplyStartMs ?? now, endMs: now, completedAtMs: now, interrupted: true });
+      this.currentReplyText = "";
+      this.currentReplyStartMs = null;
+    }
+    this.interruptsSent.push({ utteranceUntilInterrupt: cut, atMs: now });
+    this.send({ type: "interrupt", utteranceUntilInterrupt: cut, durationUntilInterruptMs: 700 });
+    return this.speakText(text, mulaw);
   }
 
   async hangUp(): Promise<void> {
     if (!this.closed) {
-      this.send({ event: "stop", streamSid: this.streamSid, stop: { callSid: this.callSid } });
-      await sleep(200);
       try { this.ws.close(); } catch { /* ignore */ }
+      await sleep(200);
     }
-    if (this.pump) clearInterval(this.pump);
   }
 
   /** Render the recorded call to 16-bit PCM. */
@@ -394,14 +502,23 @@ class SimulatedCall {
     };
     for (const p of this.playout) place(p.startMs, mulawToPcm16(p.mulaw));
     if (includeCaller) {
-      for (const c of this.callerTrack) {
-        if (mulawRms(c.mulaw) > 0.005) place(c.startMs, mulawToPcm16(c.mulaw));
-      }
+      for (const c of this.callerTrack) place(c.startMs, mulawToPcm16(c.mulaw));
     }
     const out = new Int16Array(n);
     for (let i = 0; i < n; i++) out[i] = Math.max(-32768, Math.min(32767, Math.round(mix[i]!)));
     return out;
   }
+}
+
+function toneMulaw(freq: number, ms: number): Uint8Array {
+  const n = Math.max(1, Math.round((ms / 1000) * TELEPHONE_RATE));
+  const pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / TELEPHONE_RATE;
+    const env = Math.min(1, i / 80, (n - i) / 80);
+    pcm[i] = Math.round(7000 * env * Math.sin(2 * Math.PI * freq * t) * (0.7 + 0.3 * Math.sin(2 * Math.PI * 5 * t)));
+  }
+  return pcm16ToMulawFrames(pcm);
 }
 
 // ---------------------------------------------------------------------------
@@ -442,6 +559,7 @@ interface ScenarioReport {
   transcript?: string;
   costEstimate: Record<string, unknown>;
   notes: string[];
+  relay?: Record<string, unknown>;
 }
 
 interface RunContext {
@@ -451,7 +569,20 @@ interface RunContext {
   mockBase?: string;
 }
 
-function parseTwimlStream(xml: string): { url: string; params: Record<string, string> } | null {
+function parseTwimlStream(xml: string): { url: string; params: Record<string, string>; voice: string } | null {
+  const m = /<ConversationRelay\b([^>]*)>([\s\S]*?)<\/ConversationRelay>/.exec(xml);
+  if (m) {
+    const attrs = m[1]!;
+    const url = /\burl="([^"]+)"/.exec(attrs)?.[1] ?? "";
+    const voice = /\bvoice="([^"]+)"/.exec(attrs)?.[1] ?? "";
+    const params: Record<string, string> = {};
+    for (const p of m[2]!.matchAll(/<Parameter name="([^"]+)" value="([^"]*)"/g)) params[p[1]!] = p[2]!;
+    return { url: url.replace(/&amp;/g, "&"), params, voice };
+  }
+  return null;
+}
+
+function parseTwimlStreamLegacy(xml: string): { url: string; params: Record<string, string> } | null {
   const m = /<Stream url="([^"]+)"[^>]*>([\s\S]*?)<\/Stream>/.exec(xml);
   if (!m) return null;
   const params: Record<string, string> = {};
@@ -478,7 +609,7 @@ async function forgetNumber(ctx: RunContext, phone: string): Promise<void> {
   }).catch(() => undefined);
 }
 
-async function dial(ctx: RunContext, phone: string, callSid: string): Promise<{ url: string; params: Record<string, string> }> {
+async function dial(ctx: RunContext, phone: string, callSid: string): Promise<{ url: string; params: Record<string, string>; voice: string }> {
   const hookUrl = `${ctx.opts.url}/incoming-call`;
   const params = { CallSid: callSid, From: phone, To: "+15550009999", CallStatus: "ringing", Direction: "inbound" };
   const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
@@ -487,30 +618,35 @@ async function dial(ctx: RunContext, phone: string, callSid: string): Promise<{ 
   const xml = await res.text();
   if (!res.ok) throw new Error(`/incoming-call failed: HTTP ${res.status} ${xml.slice(0, 200)}`);
   const stream = parseTwimlStream(xml);
-  if (!stream) throw new Error(`No <Stream> in TwiML (call rejected?): ${xml.slice(0, 200)}`);
+  if (!stream) throw new Error(`No <ConversationRelay> in TwiML (call rejected?): DL{xml.slice(0, 200)}`);
+  if (/welcomeGreeting=/.test(xml)) throw new Error("TwiML sets welcomeGreeting; Jingle's greeting should be streamed by the Worker instead");
   return stream;
 }
 
-/** Wait for the assistant to reply and finish speaking (playout drained + short quiet). */
+/**
+ * Wait for a COMPLETE assistant reply after afterMs:
+ *  - a spoken reply finished (text token with last: true),
+ *  - its playback drained, and
+ *  - nothing followed for FOLLOW_UP_GRACE_MS (no new tokens, no reply still being
+ *    generated, no sound playing), so post-tool replies such as Santa's Nice List
+ *    answer after check_nice_list are fully heard before the next caller line.
+ * Also returns early once the server ended the session.
+ */
 async function waitForReply(call: SimulatedCall, afterMs: number, timeoutMs: number): Promise<{ firstAudioMs: number | null }> {
   const deadline = Date.now() + timeoutMs;
   let firstAudioMs: number | null = null;
-  let sawAudio = false;
-  let quietSince: number | null = null;
   while (Date.now() < deadline) {
-    if (call.closed) break;
-    const seg = call.assistantSegments.find((s) => s.startMs >= afterMs - 50);
-    if (seg && !sawAudio) {
-      sawAudio = true;
-      firstAudioMs = seg.startMs;
+    const seg = call.assistantSegments.find((x) => x.startMs >= afterMs - 50);
+    if (seg && firstAudioMs === null) firstAudioMs = seg.startMs;
+    if (call.endedByServer || call.closed) {
+      await sleep(300);
+      break;
     }
-    if (sawAudio && !call.isAssistantPlaying()) {
-      quietSince ??= Date.now();
-      if (Date.now() - quietSince > 1200) break;
-    } else {
-      quietSince = null;
+    const completed = call.replies.filter((r) => r.completedAtMs >= afterMs - 50 && !r.interrupted);
+    if (completed.length && call.currentReplyText === "" && !call.isAssistantPlaying()) {
+      const lastActivity = Math.max(call.lastTokenAtMs, ...completed.map((r) => r.completedAtMs), call.playoutEndMs);
+      if (call.now() - lastActivity > FOLLOW_UP_GRACE_MS) break;
     }
-    // If debug says the call ended, stop early.
     await sleep(50);
   }
   return { firstAudioMs };
@@ -519,7 +655,7 @@ async function waitForReply(call: SimulatedCall, afterMs: number, timeoutMs: num
 async function waitForReplyStart(call: SimulatedCall, afterMs: number, timeoutMs: number): Promise<{ firstAudioMs: number | null }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline && !call.closed) {
-    const seg = call.assistantSegments.find((s) => s.startMs >= afterMs - 50);
+    const seg = call.assistantSegments.find((x) => x.startMs >= afterMs - 50);
     if (seg) return { firstAudioMs: seg.startMs };
     await sleep(30);
   }
@@ -550,8 +686,8 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
     const wsBase = ctx.opts.url.replace(/^http/, "ws");
     const streamUrl = new URL(stream.url);
     const wsUrl = wsBase + streamUrl.pathname + streamUrl.search;
-    const call = new SimulatedCall(wsUrl, callSid);
-    await call.connect({ ...stream.params, debug: "1" });
+    const call = new SimulatedCall(wsUrl, callSid, ctx.opts.url, stream.voice);
+    await call.connect({ ...stream.params, debug: "1" }, { from: phone });
 
     const latencies: TurnLatency[] = [];
     let lastCallerEndMs = 0;
@@ -559,8 +695,7 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
     const greetingStart = 0;
 
     for (const [stepIndex, step] of scenario.steps.entries()) {
-      if (call.closed) {
-        notes.push("Call ended before all steps ran.");
+      if (call.closed || call.endedByServer) {
         break;
       }
       if (step.kind === "wait_reply") {
@@ -579,7 +714,7 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
       } else if (step.kind === "say") {
         const audio = await ctx.voice.synthesize(step.text);
         console.log(`  🧒 "${step.text}"`);
-        const { endMs } = call.speak(audio);
+        const { endMs } = call.speakText(step.text, audio);
         lastCallerEndMs = endMs;
         pendingLatencyLabel = `"${step.text}"`;
         await sleep(endMs - call.now() + 100);
@@ -592,7 +727,7 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
         await sleep(step.afterMs ?? 600);
         const audio = await ctx.voice.synthesize(step.text);
         console.log(`  🧒 (interrupting) "${step.text}"`);
-        const { endMs } = call.speak(audio);
+        const { endMs } = call.interrupt(step.text, audio);
         lastCallerEndMs = endMs;
         pendingLatencyLabel = `(barge-in) "${step.text}"`;
         await sleep(Math.max(0, endMs - call.now()) + 100);
@@ -600,7 +735,8 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
         await sleep(step.ms);
       }
     }
-    await sleep(1500);
+    if (!call.endedByServer) await sleep(1500);
+    else await sleep(400);
     const durationSec = call.now() / 1000;
     const pcm = call.renderPcm(ctx.opts.recordCaller);
     await call.hangUp();
@@ -625,7 +761,7 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
       toolCalls: toolCalls.map((t) => String(t.name)),
       transfers: handoffs.map((h) => ({ from: h.from as "jingle", to: h.to as "santa" })),
       bargeIns,
-      clearReceived: call.clearCount,
+      clearReceived: call.interruptsSent.length,
     };
     const checks: CheckResult[] = scenario.checks.map((c) => ({
       id: c.id,
@@ -645,6 +781,15 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
       transcript = await transcribeWav(base + ".wav", process.env.OPENAI_API_KEY);
     }
 
+    const usage = events
+      .filter((e) => e.kind === "turn_complete" && e.usage)
+      .reduce(
+        (acc, e) => {
+          const u = e.usage as { promptTokens?: number; completionTokens?: number };
+          return { promptTokens: acc.promptTokens + (u.promptTokens ?? 0), completionTokens: acc.completionTokens + (u.completionTokens ?? 0) };
+        },
+        { promptTokens: 0, completionTokens: 0 },
+      );
     const assistantAudioSec = call.assistantSegments.reduce((n, s) => n + (s.endMs - s.startMs), 0) / 1000;
     const report: ScenarioReport = {
       scenario: scenario.name,
@@ -660,14 +805,24 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
       handoffs,
       toolCalls,
       bargeIns,
-      clearMessagesReceived: call.clearCount,
+      clearMessagesReceived: call.interruptsSent.length,
       assistantTurns,
       callerTurns,
       turnLatencies: latencies,
       checks,
-      passed: checks.every((c) => c.status !== "fail") && call.mediaMessages > 0,
+      passed: checks.every((c) => c.status !== "fail") && call.textTokens > 0 && call.relayErrors.length === 0,
       transcript,
-      costEstimate: estimateCost(durationSec, assistantAudioSec, ctx.voice.charactersSent, mode),
+      costEstimate: estimateCost(durationSec, assistantAudioSec, ctx.voice.charactersSent, mode, usage),
+      relay: {
+        replies: call.replies.map((r) => ({ text: r.text, voice: r.voice, interrupted: r.interrupted, completedAtSec: Math.round(r.completedAtMs / 100) / 10 })),
+        voiceSwitches: call.configs,
+        plays: call.plays.map((p) => ({ source: new URL(p.source).pathname, atSec: Math.round(p.atMs / 100) / 10 })),
+        interruptsSent: call.interruptsSent.length,
+        endedByServer: call.endedByServer,
+        endAtSec: call.endAtMs === null ? null : Math.round(call.endAtMs / 100) / 10,
+        playbackEndedAtSec: Math.round(call.playoutEndMs / 100) / 10,
+        errors: call.relayErrors,
+      },
       notes,
     };
     fs.writeFileSync(base + ".json", JSON.stringify(report, null, 2) + "\n");
@@ -681,16 +836,23 @@ async function runScenario(ctx: RunContext, scenario: Scenario): Promise<Scenari
   }
 }
 
-function estimateCost(callSec: number, assistantSec: number, ttsChars: number, mode: string): Record<string, unknown> {
+function estimateCost(
+  callSec: number,
+  assistantSec: number,
+  ttsChars: number,
+  mode: string,
+  usage: { promptTokens: number; completionTokens: number },
+): Record<string, unknown> {
   if (mode === "mock") return { estimatedUsd: 0, note: "Mock mode: no OpenAI API usage." };
-  // Rough estimate: Realtime audio ≈ 1 input token / 100 ms, ≈ 1 output token / 50 ms.
-  const inTokens = callSec * 10;
-  const outTokens = assistantSec * 20;
-  const realtime = (inTokens * 32 + outTokens * 64) / 1_000_000;
+  // gpt-4o-mini text pricing: $0.15 / 1M input tokens, $0.60 / 1M output tokens.
+  const llm = (usage.promptTokens * 0.15 + usage.completionTokens * 0.6) / 1_000_000;
   const tts = (ttsChars * 15) / 1_000_000;
   return {
-    estimatedUsd: Math.round((realtime + tts) * 10000) / 10000,
-    assumptions: "Approximate. gpt-realtime-2.1 audio at $32/1M input and $64/1M output tokens, assuming ~10 input tokens/s of call audio and ~20 output tokens/s of assistant speech; caller TTS at tts-1 $15/1M characters. Text tokens for instructions are not included. Check the OpenAI usage dashboard for actual spend.",
+    estimatedUsd: Math.round((llm + tts) * 100000) / 100000,
+    assumptions:
+      "Approximate OpenAI spend only: gpt-4o-mini text at $0.15/1M input and $0.60/1M output tokens (summed from the Worker's reported usage), plus test caller TTS at ~$15/1M characters. Twilio ConversationRelay (speech recognition + ElevenLabs voices) is billed by Twilio per minute and is not included.",
+    llmPromptTokens: usage.promptTokens,
+    llmCompletionTokens: usage.completionTokens,
     callSeconds: Math.round(callSec),
     assistantSpeechSeconds: Math.round(assistantSec),
   };
@@ -793,8 +955,8 @@ async function main(): Promise<number> {
     const mockPort = await freePort(opts.mockPort);
     mockBase = `http://127.0.0.1:${mockPort}`;
     fs.mkdirSync(opts.outDir, { recursive: true });
-    spawnLogged(process.execPath, ["scripts/mock-realtime.ts"], path.join(opts.outDir, "mock-realtime.log"), { MOCK_PORT: String(mockPort) });
-    if (!(await waitForHttp(`${mockBase}/mock/health`, 10000))) throw new Error("Mock Realtime server did not start");
+    spawnLogged(process.execPath, ["scripts/mock-openai-chat.ts"], path.join(opts.outDir, "mock-openai-chat.log"), { MOCK_PORT: String(mockPort) });
+    if (!(await waitForHttp(`${mockBase}/mock/health`, 10000))) throw new Error("Mock OpenAI Chat server did not start");
 
     const workerPort = await freePort(8790);
     const persist = path.join(ROOT, ".wrangler", "test-calls-state");
@@ -804,7 +966,7 @@ async function main(): Promise<number> {
       [
         "dev", "--local", "--port", String(workerPort), "--inspector-port", String(workerPort + 1000),
         "--persist-to", persist,
-        "--var", `OPENAI_REALTIME_URL:${mockBase}/v1/realtime`,
+        "--var", `OPENAI_CHAT_URL:${mockBase}/v1/chat/completions`,
         "--var", "TEST_CALL_DEBUG:true",
         "--var", "DAILY_CALL_CAP:0",
         "--var", "REQUIRE_TWILIO_SIGNATURE:false",
