@@ -206,6 +206,9 @@ describe("prompt generation with pre-registration", () => {
     expect(opening).toContain("Oh, hello Maya!");
     expect(opening).toContain("do not ask who is calling");
     expect(opening).not.toContain("Who am I speaking with today?");
+    const jingleInst = buildInstructions("jingle", card);
+    expect(jingleInst).toContain("You ALREADY know you are speaking with Maya");
+    expect(jingleInst).not.toContain("ask who you are speaking with");
     expect(buildInstructions("jingle", card)).toContain("pre-registered");
   });
 

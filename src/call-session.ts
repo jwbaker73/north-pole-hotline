@@ -39,6 +39,7 @@ import {
   toChatTools,
 } from "./openai-chat";
 import { stripStageDirections, isAudioTag } from "./stage-directions";
+import { CALLER_GOODBYE_RE, SPOKEN_GOODBYE_RE, detectFallbackTransfer, shouldSpeakFallbackFarewell } from "./call-helpers";
 import {
   type ConversationRelayInbound,
   crEndMessage,
@@ -248,7 +249,10 @@ export class NorthPoleCallSession extends DurableObject<Env> {
         break;
       case "info": {
         const m = msg as { name?: string; value?: unknown };
-        if (m.name === "configUpdated") this.debug("config_updated", { value: m.value });
+        if (m.name === "configUpdated") {
+          this.log("ConversationRelay configUpdated");
+          this.debug("config_updated", { value: m.value });
+        }
         break;
       }
       case "agentSpeaking": {
@@ -412,11 +416,16 @@ export class NorthPoleCallSession extends DurableObject<Env> {
 
   private handoffFrom: PersonaId | null = null;
 
-  private async runTurn(input: { callerText?: string; cue?: string; latencyFrom: number; silenceCue?: boolean }): Promise<void> {
+  private async runTurn(input: {
+    callerText?: string;
+    cue?: string;
+    latencyFrom: number;
+    silenceCue?: boolean;
+    forceEndReason?: string;
+  }): Promise<void> {
     if (this.ended || this.endRequested) return;
     // A silence check-in that waited in the queue while the caller spoke is stale.
     if (input.silenceCue && (this.queuedPrompts.length || this.promptTimer !== null || this.lastCallerActivityAt > input.latencyFrom)) {
-      this.suppressAfterSilenceGoodbye = false;
       return;
     }
     const apiKey = this.env.OPENAI_API_KEY;
@@ -548,16 +557,35 @@ export class NorthPoleCallSession extends DurableObject<Env> {
       turn.spoken += oops;
     }
 
-    // Safety net: the child said goodbye and the persona said goodbye, but the
-    // model forgot to call end_call. End cleanly after the spoken goodbye.
+    // Safety net 1: the call is ending (max duration or final silence check-in)
+    // and the persona spoke a goodbye without calling end_call. Pass the live
+    // turn so finishWithGoodbye does NOT speak a second fallback farewell.
+    if (!endCall && input.forceEndReason) {
+      endCall = {};
+    }
+
+    // Safety net 2: the child said goodbye and the persona said goodbye, but
+    // the model forgot to call end_call. End cleanly after the spoken goodbye.
     if (!endCall && !transfer && input.callerText && CALLER_GOODBYE_RE.test(input.callerText) && SPOKEN_GOODBYE_RE.test(turn.spoken)) {
       this.log("caller and persona said goodbye without end_call; ending after goodbye");
       this.debug("goodbye_fallback", { persona: this.persona });
       endCall = {};
     }
 
+    // Safety net 3: the persona verbally promised a handoff (e.g. "Let me get
+    // Santa, click.") or the caller explicitly asked Jingle for Santa/Sprinkles
+    // without the model calling transfer_to. Perform the real voice switch.
+    if (!endCall && !transfer) {
+      const fallbackTransfer = detectFallbackTransfer(this.persona, input.callerText, turn.spoken);
+      if (fallbackTransfer) {
+        this.log("transfer fallback triggered (" + fallbackTransfer.reason + ") -> " + fallbackTransfer.persona);
+        this.debug("transfer_fallback", { from: this.persona, to: fallbackTransfer.persona, reason: fallbackTransfer.reason });
+        transfer = fallbackTransfer;
+      }
+    }
+
     if (endCall) {
-      await this.finishWithGoodbye(turn, endCall.farewell, "end_call");
+      await this.finishWithGoodbye(turn, endCall.farewell, input.forceEndReason ?? "end_call");
       this.turn = null;
       return;
     }
@@ -577,15 +605,8 @@ export class NorthPoleCallSession extends DurableObject<Env> {
     this.debug("turn_complete", { persona: this.persona, spoken: turn.spoken, usage });
     this.turn = null;
 
-    if (this.suppressAfterSilenceGoodbye) {
-      this.suppressAfterSilenceGoodbye = false;
-      await this.finishWithGoodbye(null, undefined, "silence goodbye");
-      return;
-    }
     this.armSilenceTimer();
   }
-
-  private suppressAfterSilenceGoodbye = false;
 
   // -------------------------------------------------------------------------
   // Output to ConversationRelay
@@ -628,8 +649,8 @@ export class NorthPoleCallSession extends DurableObject<Env> {
     return this.publicBase + "/audio/" + sound + ".wav";
   }
 
-  private playSound(sound: SoundName): void {
-    this.sendRelay(crPlayMessage(this.audioUrl(sound), { loop: 1, preemptible: false }));
+  private playSound(sound: SoundName, opts: { interruptible?: boolean } = {}): void {
+    this.sendRelay(crPlayMessage(this.audioUrl(sound), { loop: 1, preemptible: false, ...opts }));
     const now = Date.now();
     this.playbackEndAt = Math.max(this.playbackEndAt, now) + soundDurationMs(sound) + 150;
     this.debug("play", { sound, source: this.audioUrl(sound) });
@@ -673,7 +694,7 @@ export class NorthPoleCallSession extends DurableObject<Env> {
     this.debug("transfer", { from, to });
 
     // 2. Sleigh-bell transition (played after the handoff line finishes).
-    this.playSound("sleigh_bells");
+    this.playSound("sleigh_bells", { interruptible: false });
 
     // 3. Switch the ElevenLabs voice for everything sent after this message.
     const voice = this.voiceFor(to);
@@ -793,12 +814,17 @@ export class NorthPoleCallSession extends DurableObject<Env> {
     const stage = Math.min(this.silenceStage, SILENCE_PROMPTS.length - 1);
     this.silenceStage++;
     const prompt = SILENCE_PROMPTS[stage]!;
-    if (stage === SILENCE_PROMPTS.length - 1) this.suppressAfterSilenceGoodbye = true;
+    const isFinalSilence = stage === SILENCE_PROMPTS.length - 1;
     this.log("silence check-in stage " + (stage + 1));
     this.silenceCueActive = true;
     this.enqueue(async () => {
       try {
-        await this.runTurn({ cue: prompt, latencyFrom: Date.now(), silenceCue: true });
+        await this.runTurn({
+          cue: prompt,
+          latencyFrom: Date.now(),
+          silenceCue: true,
+          ...(isFinalSilence ? { forceEndReason: "silence_goodbye" } : {}),
+        });
       } finally {
         this.silenceCueActive = false;
       }
@@ -811,11 +837,10 @@ export class NorthPoleCallSession extends DurableObject<Env> {
     this.setTimer(() => {
       if (this.ended || this.endRequested || this.goodbyeRequested) return;
       this.goodbyeRequested = true;
-      this.suppressAfterSilenceGoodbye = true;
       this.clearSilenceTimer();
       this.log("max call duration approaching, saying goodbye");
       if (this.turn) this.turn.abort.abort();
-      this.enqueue(() => this.runTurn({ cue: timeLimitInstruction(), latencyFrom: Date.now() }));
+      this.enqueue(() => this.runTurn({ cue: timeLimitInstruction(), latencyFrom: Date.now(), forceEndReason: "max_duration" }));
     }, warnMs);
     this.setTimer(() => {
       if (this.ended) return;
@@ -829,11 +854,11 @@ export class NorthPoleCallSession extends DurableObject<Env> {
    */
   private async finishWithGoodbye(turn: TurnState | null, farewell: string | undefined, reason: string): Promise<void> {
     if (this.ended || this.endRequested) return;
+    this.endRequested = true;
     this.goodbyeRequested = true;
     this.clearSilenceTimer();
 
-    const spokeThisTurn = Boolean(turn && turn.spoken.trim());
-    if (!spokeThisTurn) {
+    if (shouldSpeakFallbackFarewell(turn?.spoken)) {
       const text = farewell?.trim() || DEFAULT_FAREWELLS[this.persona];
       this.sendText(text);
       if (turn) turn.spoken += text;
@@ -870,7 +895,7 @@ export class NorthPoleCallSession extends DurableObject<Env> {
     this.setTimer(() => {
       try { this.twilio?.close(1000, reason); } catch { /* ignore */ }
       this.cleanup(reason);
-    }, 1500);
+    }, 5000);
     this.ended = true;
   }
 
@@ -925,6 +950,4 @@ export class NorthPoleCallSession extends DurableObject<Env> {
 
 export { personaLabel };
 
-const CALLER_GOODBYE_RE = /\b(bye|goodbye|good bye|gotta go|have to go)\b/i;
-const SPOKEN_GOODBYE_RE = /\b(bye|goodbye|good bye|sweet dreams|see you|talk (to you )?soon|call back anytime)\b/i;
-
+export { detectFallbackTransfer };

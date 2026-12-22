@@ -280,3 +280,52 @@ describe("OpenAI Chat Completions streaming", () => {
   });
 });
 
+
+import { detectFallbackTransfer, shouldSpeakFallbackFarewell } from "../src/call-helpers";
+
+describe("detectFallbackTransfer", () => {
+  it("catches Jingle promising to get Santa without calling transfer_to", () => {
+    expect(
+      detectFallbackTransfer("jingle", "When is Santa coming on the line?", "Oh, I got carried away! Let me get Santa, click."),
+    ).toEqual({ persona: "santa", reason: "spoken_handoff_fallback" });
+    expect(
+      detectFallbackTransfer("jingle", "Sure!", "Hang on one sparkly second, I'll pass you over to Santa!"),
+    ).toEqual({ persona: "santa", reason: "spoken_handoff_fallback" });
+  });
+
+  it("catches Santa promising to get Sprinkles without calling transfer_to", () => {
+    expect(
+      detectFallbackTransfer("santa", "Yes please!", "Of course! Sprinkles is down in the workshop. Let me get her..."),
+    ).toEqual({ persona: "sprinkles", reason: "spoken_handoff_fallback" });
+  });
+
+  it("triggers caller_request_fallback when caller explicitly asks Jingle for Santa or Sprinkles", () => {
+    expect(
+      detectFallbackTransfer("jingle", "When is Santa coming on the line?", "Oh, we're having so much fun!"),
+    ).toEqual({ persona: "santa", reason: "caller_request_fallback" });
+    expect(
+      detectFallbackTransfer("jingle", "Santa", "Ooh, wonderful!"),
+    ).toEqual({ persona: "santa", reason: "caller_request_fallback" });
+    expect(
+      detectFallbackTransfer("jingle", "I want to talk to Sprinkles", "She's super busy!"),
+    ).toEqual({ persona: "sprinkles", reason: "caller_request_fallback" });
+  });
+
+  it("does not false-positive on normal Jingle questions or wish mentions", () => {
+    expect(
+      detectFallbackTransfer("jingle", "My name is Maya", "Hi Maya! Who would you like to talk to: Santa, or one of my elf friends down in the workshop?"),
+    ).toBeNull();
+    expect(
+      detectFallbackTransfer("jingle", "I want a red bike from Santa", "Ooh, a red bike sounds awesome! Would you like to talk to Santa or the workshop?"),
+    ).toBeNull();
+  });
+});
+
+describe("shouldSpeakFallbackFarewell", () => {
+  it("suppresses fallback farewell when the model already spoke a goodbye", () => {
+    expect(shouldSpeakFallbackFarewell("Merry Christmas, bye bye!")).toBe(false);
+    expect(shouldSpeakFallbackFarewell("   ")).toBe(true);
+    expect(shouldSpeakFallbackFarewell(null)).toBe(true);
+    expect(shouldSpeakFallbackFarewell(undefined)).toBe(true);
+  });
+});

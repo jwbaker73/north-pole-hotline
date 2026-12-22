@@ -32,7 +32,7 @@ export const TOOL_DEFINITIONS: RealtimeFunctionTool[] = [
     type: "function",
     name: "transfer_to",
     description:
-      "Pass the phone to another North Pole character. First say a short in-character handoff line, then call this. persona: 'santa', 'sprinkles' (the workshop elf) or 'jingle' (the switchboard elf).",
+      "Pass the phone to another North Pole character and switch voices. Call this immediately whenever the caller wants Santa or Sprinkles (you may include a short handoff line or call with no text — the switchboard plays sleigh bells and speaks a handoff line if needed). persona: 'santa', 'sprinkles' (the workshop elf) or 'jingle' (the switchboard elf).",
     parameters: {
       type: "object",
       properties: {
